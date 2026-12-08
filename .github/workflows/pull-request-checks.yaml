@@ -1,0 +1,200 @@
+# Lints and tests every pull request. main requires this check.
+# Pull requests here may come from forks, so the job runs on GitHub-hosted
+# runners only, reads the repository and holds no secret.
+name: Pull request checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pull-request-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: lint and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: JSON files parse
+        run: |
+          set -euo pipefail
+          git ls-files -z '*.json' | xargs -0 -r -n1 jq empty
+
+      - name: Shell scripts pass shellcheck
+        run: |
+          set -euo pipefail
+          scripts=()
+          while IFS= read -r -d '' f; do
+            if head -n1 "$f" | grep -Eq '^#!.*[/ ](bash|sh)( |$)'; then scripts+=("$f"); fi
+          done < <(git ls-files -z)
+          printf 'shellcheck %s\n' "${scripts[@]}"
+          shellcheck "${scripts[@]}"
+
+      - name: PowerShell scripts parse
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($f in (git ls-files '*.ps1')) {
+            $errors = $null
+            $tokens = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f).Path, [ref]$tokens, [ref]$errors) | Out-Null
+            foreach ($e in $errors) {
+              Write-Output "::error file=$f,line=$($e.Extent.StartLineNumber)::$($e.Message)"
+              $failed = $true
+            }
+            Write-Output "parsed $f"
+          }
+          if ($failed) { exit 1 }
+
+      - name: Marketplaces, manifests and hooks agree
+        shell: python3 -I {0}
+        run: |
+          import base64, json, pathlib, re, sys
+
+          errors = []
+          def check(ok, message):
+              if not ok:
+                  errors.append(message)
+
+          SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
+          plugins = sorted(p for p in pathlib.Path("plugins").iterdir() if p.is_dir())
+          manifests = {}
+          for plugin in plugins:
+              for kind in (".claude-plugin", ".codex-plugin"):
+                  path = plugin / kind / "plugin.json"
+                  if path.exists():
+                      manifest = json.loads(path.read_text())
+                      manifests[(plugin.name, kind)] = manifest
+                      check(manifest.get("name") == plugin.name, f"{path}: name is not {plugin.name}")
+                      check(SEMVER.match(str(manifest.get("version", ""))), f"{path}: version is not X.Y.Z")
+              check((plugin.name, ".claude-plugin") in manifests, f"{plugin}: no .claude-plugin/plugin.json")
+              versions = {m["version"] for (name, _), m in manifests.items() if name == plugin.name}
+              check(len(versions) <= 1, f"{plugin}: its manifests name different versions {sorted(versions)}")
+
+          for market, kind in ((".claude-plugin/marketplace.json", ".claude-plugin"), (".agents/plugins/marketplace.json", ".codex-plugin")):
+              listed = set()
+              for entry in json.loads(pathlib.Path(market).read_text())["plugins"]:
+                  source = entry["source"] if isinstance(entry["source"], str) else entry["source"]["path"]
+                  root = pathlib.Path(source).resolve().relative_to(pathlib.Path.cwd())
+                  listed.add(root.name)
+                  check(root.parent == pathlib.Path("plugins"), f"{market}: {entry['name']} points outside plugins/")
+                  check(root.name == entry["name"], f"{market}: {entry['name']} points at {root}")
+                  check((root.name, kind) in manifests, f"{market}: {entry['name']} has no {kind}/plugin.json")
+              unlisted = {name for (name, k) in manifests if k == kind} - listed
+              check(not unlisted, f"{market}: does not list {sorted(unlisted)}")
+
+          for (name, kind), manifest in manifests.items():
+              root = pathlib.Path("plugins") / name
+              for key in ("mcpServers", "hooks"):
+                  if isinstance(manifest.get(key), str):
+                      check((root / manifest[key]).is_file(), f"{root}/{kind}: {key} names a missing {manifest[key]}")
+
+          ROOT_PATH = re.compile(r"\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/([\w./-]+)")
+          ENCODED = re.compile(r"-EncodedCommand\s+([A-Za-z0-9+/=]+)")
+          COMBINE = re.compile(r"Combine\(\$env:PLUGIN_ROOT,\s*((?:'[^']+'(?:,\s*)?)+)\)")
+          for hooks_file in sorted(pathlib.Path("plugins").glob("*/**/hooks.json")):
+              root = pathlib.Path("plugins") / hooks_file.relative_to("plugins").parts[0]
+              commands = []
+              def walk(node):
+                  if isinstance(node, dict):
+                      commands.extend(v for k, v in node.items() if k.startswith("command") and isinstance(v, str))
+                      for v in node.values():
+                          walk(v)
+                  elif isinstance(node, list):
+                      for v in node:
+                          walk(v)
+              walk(json.loads(hooks_file.read_text()))
+              check(commands, f"{hooks_file}: names no command")
+              for command in commands:
+                  targets = ROOT_PATH.findall(command)
+                  for encoded in ENCODED.findall(command):
+                      decoded = base64.b64decode(encoded).decode("utf-16-le")
+                      parts = [re.findall(r"'([^']+)'", c) for c in COMBINE.findall(decoded)]
+                      check(parts, f"{hooks_file}: an encoded command names no plugin file")
+                      targets += ["/".join(p) for p in parts]
+                  for target in targets:
+                      check((root / target).is_file(), f"{hooks_file}: names a missing {root / target}")
+                  direct = ROOT_PATH.match(command)
+                  if direct and (root / direct[1]).is_file():
+                      check((root / direct[1]).stat().st_mode & 0o111, f"{hooks_file}: {root / direct[1]} runs directly but is not executable")
+
+          for message in errors:
+              print(f"::error::{message}")
+          print(f"checked {len(plugins)} plugins, {len(manifests)} manifests")
+          sys.exit(1 if errors else 0)
+
+      - name: The nebguard wrapper fails open and warns at session start
+        run: |
+          set -euo pipefail
+          wrapper="$PWD/plugins/nebguard/bin/nebguard"
+          export CLAUDE_PLUGIN_ROOT="$PWD/plugins/nebguard"
+          expected="$(jq -r .version "$CLAUDE_PLUGIN_ROOT/.claude-plugin/plugin.json")"
+          home="$(mktemp -d)"
+          out="$RUNNER_TEMP/out" err="$RUNNER_TEMP/err"
+
+          # No binary: session start warns, any other hook stays silent; both exit 0.
+          HOME="$home" "$wrapper" session start >"$out" 2>"$err"
+          grep -q 'NebGuard is INACTIVE' "$err"
+          HOME="$home" "$wrapper" pre-tool-use >"$out" 2>"$err"
+          test ! -s "$out" && test ! -s "$err"
+
+          # A stand-in binary that reports STUB_VERSION and echoes what it ran.
+          mkdir -p "$home/.claude/bin"
+          cat >"$home/.claude/bin/nebguard" <<'STUB'
+          #!/bin/sh
+          [ "$1" = version ] && { echo "nebguard $STUB_VERSION"; exit 0; }
+          echo "ran $*"
+          STUB
+          chmod +x "$home/.claude/bin/nebguard"
+
+          # A binary older than the plugin: session start warns, then runs it.
+          STUB_VERSION=0.0.1 HOME="$home" "$wrapper" session start >"$out" 2>"$err"
+          grep -q "Installed binary 0.0.1 is older than the expected $expected" "$err"
+          grep -qx 'ran session start' "$out"
+
+          # The expected binary: no warning, every hook runs it.
+          STUB_VERSION="$expected" HOME="$home" "$wrapper" session start >"$out" 2>"$err"
+          test ! -s "$err"
+          grep -qx 'ran session start' "$out"
+          STUB_VERSION="$expected" HOME="$home" "$wrapper" pre-tool-use >"$out" 2>"$err"
+          grep -qx 'ran pre-tool-use' "$out"
+
+      - name: The Codex prerequisite hook names what is missing
+        run: |
+          set -euo pipefail
+          hook="$PWD/plugins/nebcore-ai/codex/session-start.sh"
+          bin="$(mktemp -d)"
+          run() { PATH="$bin:/usr/bin:/bin" /bin/bash "$hook"; }
+
+          out="$(run)"
+          grep -q 'because nebcli is not installed' <<<"$out"
+
+          # A stand-in nebcli that reports STUB_VERSION; its mcp answers as STUB_MCP says.
+          cat >"$bin/nebcli" <<'STUB'
+          #!/bin/sh
+          case "$1" in
+            --version) echo "nebcli version $STUB_VERSION" ;;
+            mcp)
+              [ "$STUB_MCP" = ok ] && exit 0
+              echo 'no platform URL configured: set PLATFORM_URL env or run `nebcli login`' >&2
+              exit 1 ;;
+          esac
+          STUB
+          chmod +x "$bin/nebcli"
+
+          out="$(STUB_VERSION=6.12.0 STUB_MCP=ok run)"
+          grep -q 'nebcli 6.12.0 is older than the required 6.13.0' <<<"$out"
+
+          out="$(STUB_VERSION=6.13.0 STUB_MCP=logged-out run)"
+          grep -q 'because nebcli is not logged in' <<<"$out"
+
+          out="$(STUB_VERSION=6.13.0 STUB_MCP=ok run)"
+          test -z "$out"
