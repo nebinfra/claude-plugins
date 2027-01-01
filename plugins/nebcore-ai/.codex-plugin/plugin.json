@@ -1,6 +1,6 @@
 {
   "name": "nebcore-ai",
-  "version": "8.1.1",
+  "version": "8.1.2",
   "description": "NebCore platform tools over the authenticated nebcli MCP bridge.",
   "author": {
     "name": "NebInfra",
